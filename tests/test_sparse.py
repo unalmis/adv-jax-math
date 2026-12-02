@@ -598,6 +598,41 @@ def test_sparse_pullback_hijax_vmap():
 
 @pytest.mark.unit
 @pytest.mark.skipif(not _HAS_HIJAX, reason="HiJAX requires JAX 0.11 or newer")
+def test_sparse_pullback_hijax_nested_vmap_with_shared_inputs():
+    """Nested batching should sum shared cotangents and ignore closure tangents."""
+    x = jnp.arange(1.0, 25.0).reshape(3, 2, 4) / 10
+    shared = jnp.arange(1.0, 4.0) / 3
+    scale = jnp.arange(1.0, 9.0).reshape(2, 4) / 5
+
+    def apply(x, shared, scale):
+        y = {"x": x, "shared": shared}
+        return sparse_pullback_map(
+            lambda y: scale * (y["x"] ** 2 + y["shared"] ** 3), y
+        )(y)
+
+    inner = jax.vmap(apply, in_axes=(1, None, 0), out_axes=1)
+    wrapped = jax.jit(jax.vmap(inner, in_axes=(2, None, 1), out_axes=2))
+    primals = (x, shared, scale)
+    out, tangent = jax.jvp(wrapped, primals, jax.tree.map(jnp.ones_like, primals))
+
+    shared = shared[:, None, None]
+    x_slope = 2 * x * scale
+    shared_slope = 3 * shared**2 * scale
+    np.testing.assert_allclose(out, scale * (x**2 + shared**3), rtol=1e-6)
+    np.testing.assert_allclose(tangent, x_slope + shared_slope, rtol=1e-6)
+
+    _, pullback = jax.vjp(wrapped, *primals)
+    cotangent = jnp.linspace(0.1, 1.0, x.size).reshape(x.shape)
+    x_ct, shared_ct, scale_ct = pullback(cotangent)
+    np.testing.assert_allclose(x_ct, x_slope * cotangent, rtol=1e-6)
+    np.testing.assert_allclose(
+        shared_ct, (shared_slope * cotangent).sum(axis=(1, 2)), rtol=1e-6
+    )
+    np.testing.assert_array_equal(scale_ct, jnp.zeros_like(scale))
+
+
+@pytest.mark.unit
+@pytest.mark.skipif(not _HAS_HIJAX, reason="HiJAX requires JAX 0.11 or newer")
 def test_sparse_pullback_hijax_reuses_diagonal(monkeypatch):
     """Linearized and transposed calls should not recompute the diagonal."""
     from adv_jax_math._sparse import _SparsePullbackPrimitive
@@ -686,7 +721,7 @@ def test_sparse_pullback_legacy_backend(monkeypatch):
     sys.modules[module_name] = legacy_module
     try:
         with monkeypatch.context() as patch:
-            patch.setattr(jax, "__version__", "0.10.0")
+            patch.setitem(sys.modules, "jax.experimental.hijax", None)
             spec.loader.exec_module(legacy_module)
 
         x = jnp.arange(1.0, 5.0)

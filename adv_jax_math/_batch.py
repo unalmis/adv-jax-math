@@ -211,18 +211,16 @@ def _shard(f, mesh):
                 _empty_leading_axis_like(f),
                 _reshard_leaf_to_replicated(f, mesh),
             )
-        # Change the divisible prefix directly to the batching layout. Replicate
-        # only the small global remainder that is evaluated on one device.
-        sf = jax.device_put(
-            f if shardable_size == f.shape[0] else f[:shardable_size], sharding
-        )
         if shardable_size < f.shape[0]:
-            rf = f[shardable_size:]
+            # Split transposes by concatenating the cotangents. Independent
+            # slices can require a mesh context to pad Explicit cotangents.
+            sf, rf = jax.lax.split(f, (shardable_size, f.shape[0] - shardable_size))
             rf = _reshard_leaf_to_replicated(rf, mesh)
         else:
             # Avoid slicing an empty Explicit array on JAX 0.10.2. The empty
             # remainder is never evaluated, so it does not need a device layout.
-            rf = _empty_leading_axis_like(f)
+            sf, rf = f, _empty_leading_axis_like(f)
+        sf = jax.device_put(sf, sharding)
     else:
         sf = f[:shardable_size]
         rf = f[shardable_size:]
