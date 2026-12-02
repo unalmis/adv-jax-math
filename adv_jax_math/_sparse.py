@@ -9,7 +9,6 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 from jax.tree_util import tree_leaves, tree_map
-from packaging import version
 
 from ._batch import (
     _batch_and_remainder,
@@ -49,15 +48,20 @@ def _contract_sparse_jvp(out_ndim, diagonal, tangent):
     return product.sum(axis=tuple(range(out_ndim, product.ndim)))
 
 
-if version.parse(jax.__version__) >= version.parse("0.11.0"):  # noqa: C901
-    from equinox import internal as eqxi
-    from jax._src.interpreters.ad import add_tangents
+try:
     from jax.experimental.hijax import Zero, jvp_from_lin
 
     try:
         from jax.experimental.hijax import HiPrim
     except ImportError:
         from jax.experimental.hijax import VJPHiPrimitive as HiPrim
+except ImportError:
+    HiPrim = None
+
+if HiPrim is not None:  # noqa: C901
+    from equinox import internal as eqxi
+    from jax._src.interpreters.ad import add_tangents
+    from jax.experimental import hijax
 
     class _SparsePullbackPrimitive(HiPrim):
         jvp = jvp_from_lin
@@ -80,6 +84,23 @@ if version.parse(jax.__version__) >= version.parse("0.11.0"):  # noqa: C901
                 if tree_leaves(in_dims)
                 else eqx.filter(self.out_aval, False)
             )
+
+        def batch(self, axis_data, args, dims):
+            # Older HiJAX releases build a generic batched primitive for us.
+            if hasattr(HiPrim, "batch_dim_rule"):
+                return super().batch(axis_data, args, dims)
+            if not tree_leaves(dims):
+                return self(*args), None
+
+            y, fn_dynamic = args
+            y_dims, fn_dims = dims
+            # Give each mapped output its own input block. The transpose of
+            # this broadcast sums the cotangents for shared input leaves.
+            y = hijax.bdims_at_front(axis_data, y, y_dims)
+            batched = _BatchedSparsePullbackPrimitive(
+                self, axis_data, fn_dims, y, fn_dynamic
+            )
+            return batched(y, fn_dynamic), 0
 
         def lin(self, nzs_in, y, fn_dynamic):
             out, p = self.vjp_fwd(nzs_in, y, fn_dynamic)
@@ -111,6 +132,25 @@ if version.parse(jax.__version__) >= version.parse("0.11.0"):  # noqa: C901
                 tree_map(partial(_mul_cotangent, g=g), p),
                 eqx.filter(self.in_avals[1], False),
             )
+
+    class _BatchedSparsePullbackPrimitive(_SparsePullbackPrimitive):
+        def __init__(self, primitive, axis_data, fn_dims, y, fn_dynamic):
+            super().__init__(
+                tree_map(jax.typeof, y),
+                tree_map(jax.typeof, fn_dynamic),
+                hijax.unmap_avals(axis_data, primitive.out_aval, 0),
+                fn_static=(primitive, axis_data, fn_dims),
+                higher_order=primitive.higher_order,
+            )
+            self._batched_fn = hijax.vmap_rule(
+                axis_data, primitive.expand, (0, fn_dims), 0
+            )
+
+        def _fn(self, fn_dynamic):
+            return lambda y: self._batched_fn(y, fn_dynamic)
+
+        def expand(self, y, fn_dynamic):
+            return self._batched_fn(y, fn_dynamic)
 
     def _sparse_pullback(y, *, fn, higher_order):
         fn_dynamic, fn_static = eqxi.hashable_partition(fn, eqx.is_array)
