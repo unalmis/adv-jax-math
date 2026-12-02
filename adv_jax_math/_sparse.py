@@ -149,9 +149,6 @@ if HiPrim is not None:  # noqa: C901
         def _fn(self, fn_dynamic):
             return lambda y: self._batched_fn(y, fn_dynamic)
 
-        def expand(self, y, fn_dynamic):
-            return self._batched_fn(y, fn_dynamic)
-
     def _sparse_pullback(y, *, fn, higher_order):
         fn_dynamic, fn_static = eqxi.hashable_partition(fn, eqx.is_array)
         return _SparsePullbackPrimitive(
